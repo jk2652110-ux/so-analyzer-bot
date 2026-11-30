@@ -1,0 +1,59 @@
+name: Run SO Analyzer Bot
+
+on:
+  # Har 10 minute trigger + concurrency queue = 24/7 lagatar chalu
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: so-analyzer-bot
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    # 357 min = 5 ghante 57 minute -> 5:57 par run khatam, agla turant start
+    timeout-minutes: 357
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Java 25 (Ghidra ke liye)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Cache Ghidra (570MB, ek baar download)
+        uses: actions/cache@v4
+        with:
+          path: ~/ghidra
+          key: ghidra-12.2-public
+
+      - name: Install Ghidra (cache miss par)
+        run: |
+          if [ ! -x "$HOME/ghidra/support/analyzeHeadless" ]; then
+            echo "Ghidra download ho rahi hai (570MB)..."
+            curl -sL "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip" -o "$RUNNER_TEMP/ghidra.zip"
+            unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$HOME"
+            rm -f "$RUNNER_TEMP/ghidra.zip"
+            mv "$HOME"/ghidra_12.2_PUBLIC "$HOME/ghidra"
+          fi
+          ls -l "$HOME/ghidra/support/analyzeHeadless"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        run: python so_analyzer_bot.py

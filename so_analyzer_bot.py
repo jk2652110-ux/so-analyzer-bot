@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+.so Analyzer Bot (fixed + full working)
+  1) Import Lib  -> Ghidra headless se decompiled C dump
+  2) Structure   -> ELF header + sections + program headers
+  3) Offsets     -> exported function/variable offsets
+Auto-restart: har 5 ghante 57 minute (5:57)
+"""
+
+import os
+import sys
+import re
+import json
+import time
+import shutil
+import asyncio
+import threading
+import subprocess
+import tempfile
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    filters,
+    ContextTypes,
+)
+
+# ---- Token: pehle SECRET se, warna file ke andar se ----
+TOKEN = os.getenv("TELEGRAM_TOKEN") or "9234035952:AAHR58GzTeZ4mzRNaKr4vzA3v1F1l1A35Io"
+
+# ---- Ghidra (runner par $HOME/ghidra me install hoti hai) ----
+GHIDRA_ANALYZE = os.getenv("GHIDRA_ANALYZE") or os.path.expanduser("~/ghidra/support/analyzeHeadless")
+GHIDRA_SCRIPTS = os.getenv("GHIDRA_SCRIPTS") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "ghidra_scripts"
+)
+GHIDRA_SCRIPT = "ExportDecompiledC.java"
+
+RESTART_SECONDS = 5 * 3600 + 57 * 60  # 5:57 = 21420 sec
+GHIDRA_TIMEOUT = 3000  # seconds (job limit se kam)
+
+WORK_DIR = os.path.join(tempfile.gettempdir(), "so_analyzer")
+os.makedirs(WORK_DIR, exist_ok=True)
+
+STATE_FILE = os.path.join(WORK_DIR, "state.json")
+user_files = {}  # user_id -> {"path": ..., "name": ...}
+
+
+# ----------------------------------------------------------
+# State persist (5:57 restart ke baad file yaad rahe)
+# ----------------------------------------------------------
+def load_state():
+    try:
+        with open(STATE_FILE, "r") as f:
+            data = json.load(f)
+        for uid, info in data.items():
+            if info.get("path") and os.path.exists(info["path"]):
+                user_files[uid] = info
+    except Exception:
+        pass
+
+
+def save_state():
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(user_files, f)
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------
+# AUTO RESTART — har 5 ghante 57 minute (5:57)
+# ----------------------------------------------------------
+def auto_restart():
+    time.sleep(RESTART_SECONDS)
+    print("⏰ 5:57 poore — bot auto-restart ho raha hai...", flush=True)
+    os.execl(sys.executable, sys.executable, *sys.argv)
+
+
+# ----------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------
+def get_main_keyboard():
+    keyboard = [
+        [
+            InlineKeyboardButton("📦 Import Lib (Dump C)", callback_data="import_lib"),
+            InlineKeyboardButton("🏗️ Structure", callback_data="structure"),
+        ],
+        [InlineKeyboardButton("📍 Offsets", callback_data="offsets")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+def run_cmd(cmd, timeout=600, env=None):
+    r = subprocess.run(
+        cmd, capture_output=True, text=True, errors="replace",
+        timeout=timeout, env=env,
+    )
+    return r
+
+
+def readelf(args, path):
+    exe = shutil.which("readelf")
+    if not exe:
+        raise RuntimeError("readelf nahi mila — runner par binutils install hai, local chalane par `pkg install binutils` karo.")
+    r = run_cmd([exe] + args + [path], timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError("readelf fail: " + (r.stderr or r.stdout or "")[:500])
+    return r.stdout
+
+
+def out_path(ext):
+    return os.path.join(WORK_DIR, f"out_{int(time.time()*1000)}{ext}")
+
+
+# ----------------------------------------------------------
+# 1) Import Lib — Ghidra headless decompile
+# ----------------------------------------------------------
+def decompile_to_c(input_path, uid):
+    if not (os.path.exists(GHIDRA_ANALYZE) and os.access(GHIDRA_ANALYZE, os.X_OK)):
+        raise RuntimeError(f"Ghidra analyzeHeadless nahi mili: {GHIDRA_ANALYZE}")
+    script_full = os.path.join(GHIDRA_SCRIPTS, GHIDRA_SCRIPT)
+    if not os.path.exists(script_full):
+        raise RuntimeError(f"Ghidra script nahi mili: {script_full}")
+
+    out_c = out_path(".c")
+    proj = os.path.join(WORK_DIR, f"proj_{uid}_{int(time.time())}")
+    env = dict(os.environ)
+    env["GHIDRA_OUT"] = out_c
+
+    cmd = [
+        GHIDRA_ANALYZE, proj, "AnProj",
+        "-import", input_path,
+        "-scriptPath", GHIDRA_SCRIPTS,
+        "-deleteProject",
+        "-postScript", GHIDRA_SCRIPT,   # script ke baad koi arg nahi (env se path)
+    ]
+    try:
+        r = run_cmd(cmd, timeout=GHIDRA_TIMEOUT, env=env)
+    finally:
+        shutil.rmtree(proj, ignore_errors=True)
+
+    if not os.path.exists(out_c) or os.path.getsize(out_c) == 0:
+        tail = ((r.stderr or "") + "\n" + (r.stdout or ""))[-1200:]
+        raise RuntimeError("Ghidra decompile fail:\n" + tail)
+    return out_c
+
+
+# ----------------------------------------------------------
+# 2) Structure — ELF header + sections + program headers
+# ----------------------------------------------------------
+def elf_structure(path):
+    head = readelf(["-h", path])
+    sections = readelf(["-SW", path])
+    phdrs = readelf(["-lW", path])
+    text = (
+        f"ELF STRUCTURE — {os.path.basename(path)}\n"
+        f"{'=' * 50}\n\n"
+        f"[ELF HEADER]\n{head}\n"
+        f"[SECTION HEADERS]\n{sections}\n"
+        f"[PROGRAM HEADERS]\n{phdrs}"
+    )
+    p = out_path("_structure.txt")
+    with open(p, "w", errors="replace") as f:
+        f.write(text)
+    return p
+
+
+# ----------------------------------------------------------
+# 3) Offsets — exported symbols (FUNC + OBJECT)
+# ----------------------------------------------------------
+def get_offsets(path):
+    out = readelf(["-sW", path])
+    funcs, objs = [], []
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) < 8 or not p[0].endswith(":"):
+            continue
+        try:
+            value = int(p[1], 16)
+        except ValueError:
+            continue
+        if value == 0 or p[6] in ("UND", "ABS"):
+            continue
+        typ, name = p[3], p[7]
+        if typ == "FUNC":
+            funcs.append((value, name))
+        elif typ == "OBJECT":
+            objs.append((value, name, p[2]))
+    funcs.sort()
+    objs.sort()
+
+    lines = [
+        f"📍 OFFSETS — {os.path.basename(path)}",
+        f"Functions: {len(funcs)}  |  Variables: {len(objs)}",
+        "",
+        "--- FUNCTIONS ---",
+    ]
+    lines += [f"0x{v:016X}  {n}" for v, n in funcs]
+    lines += ["", "--- VARIABLES ---"]
+    lines += [f"0x{v:016X}  {n}  (size {s})" for v, n, s in objs]
+
+    p = out_path("_offsets.txt")
+    with open(p, "w", errors="replace") as f:
+        f.write("\n".join(lines))
+    summary = f"📍 Offsets ready — {len(funcs)} functions, {len(objs)} variables"
+    return summary, p
+
+
+# ----------------------------------------------------------
+# Commands + file
+# ----------------------------------------------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "👋 Welcome to .so Analyzer Bot!\n\n"
+        "Mujhe ek .so file bhejein. Uske baad 3 options milenge:\n"
+        "1. 📦 Import Lib — Ghidra se decompiled C dump\n"
+        "2. 🏗️ Structure — ELF header + sections + program headers\n"
+        "3. 📍 Offsets — exported function/variable offsets\n\n"
+        "Pehle file bhejo!",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    name = doc.file_name or ""
+    if not name.lower().endswith(".so"):
+        await update.message.reply_text("❌ Sirf .so file bhejein.")
+        return
+
+    await update.message.reply_text("⏳ File download ho rahi hai...")
+    uid = update.effective_user.id
+    try:
+        tgfile = await doc.get_file()
+        base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(name))[:80] or "file.so"
+        path = os.path.join(WORK_DIR, f"{uid}_{int(time.time())}_{base}")
+        await tgfile.download_to_drive(path)
+    except Exception as e:
+        await update.message.reply_text(
+            f"❌ Download fail: {e}\n(File 20MB se chhoti honi chahiye.)"
+        )
+        return
+
+    user_files[uid] = {"path": path, "name": base}
+    save_state()
+
+    await update.message.reply_text(
+        f"✅ File mil gayi: {base}\n\nAb batayein aapko kya chahiye:",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+# ----------------------------------------------------------
+# Buttons
+# ----------------------------------------------------------
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    uid = query.from_user.id
+    info = user_files.get(uid)
+
+    if not info or not os.path.exists(info["path"]):
+        await query.edit_message_text(
+            "❌ File nahi mili. Dobara .so file bhejein.",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+
+    path = info["path"]
+    action = query.data
+    base = os.path.splitext(info["name"])[0]
+
+    try:
+        if action == "import_lib":
+            await query.edit_message_text(
+                "⏳ Ghidra analysis + decompile chal raha hai...\n"
+                "(5–20 min lag sakte hain — tab tak bot busy rahega)"
+            )
+            out = await asyncio.to_thread(decompile_to_c, path, uid)
+            size = os.path.getsize(out)
+            with open(out, "rb") as fh:
+                await query.message.reply_document(
+                    document=fh,
+                    filename=f"{base}_decompiled.c",
+                    caption="✅ Decompiled C code",
+                )
+            await query.edit_message_text(
+                f"✅ Import Lib complete! ({size} bytes)\n\nAur kuch chahiye?",
+                reply_markup=get_main_keyboard(),
+            )
+
+        elif action == "structure":
+            await query.edit_message_text("⏳ Structure nikal rahe hain...")
+            out = await asyncio.to_thread(elf_structure, path)
+            with open(out, "rb") as fh:
+                await query.message.reply_document(
+                    document=fh,
+                    filename=f"{base}_structure.txt",
+                    caption="✅ ELF Structure (header + sections + program headers)",
+                )
+            await query.edit_message_text(
+                "✅ Structure ready!\n\nAur kuch chahiye?",
+                reply_markup=get_main_keyboard(),
+            )
+
+        elif action == "offsets":
+            await query.edit_message_text("⏳ Offsets nikal rahe hain...")
+            summary, out = await asyncio.to_thread(get_offsets, path)
+            await query.message.reply_text(summary)
+            with open(out, "rb") as fh:
+                await query.message.reply_document(
+                    document=fh,
+                    filename=f"{base}_offsets.txt",
+                    caption="✅ Offsets list",
+                )
+            await query.edit_message_text(
+                "✅ Offsets ready!\n\nAur kuch chahiye?",
+                reply_markup=get_main_keyboard(),
+            )
+
+    except Exception as e:
+        await query.edit_message_text(
+            f"❌ Error: {str(e)[:800]}",
+            reply_markup=get_main_keyboard(),
+        )
+
+
+async def hint_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Sirf .so file bhejo, ya /start dabao 👇",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+async def on_error(update, context):
+    print(f"ERROR: {context.error}", flush=True)
+
+
+# ----------------------------------------------------------
+# Main
+# ----------------------------------------------------------
+def main():
+    if not TOKEN or ":" not in TOKEN:
+        sys.exit("TELEGRAM_TOKEN set karo (secret ya file).")
+
+    load_state()
+    threading.Thread(target=auto_restart, daemon=True).start()
+
+    app = ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, hint_text))
+    app.add_handler(CallbackQueryHandler(button_handler))
+    app.add_error_handler(on_error)
+
+    print("🤖 Bot chal raha hai... (auto-restart har 5:57)", flush=True)
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()

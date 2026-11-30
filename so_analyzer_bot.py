@@ -146,6 +146,7 @@ def decompile_to_c(input_path, uid):
         if os.path.exists(out_c):
             os.remove(out_c)
         proj = os.path.join(WORK_DIR, f"proj_{uid}_{int(time.time())}_{i}")
+        os.makedirs(proj, exist_ok=True)  # Ghidra ko project dir pehle se chahiye
         env = dict(os.environ)
         env["GHIDRA_OUT"] = out_c
 

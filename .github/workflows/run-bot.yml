@@ -57,7 +57,7 @@ jobs:
         run: |
           set -e
           T="$RUNNER_TEMP/smoke"
-          mkdir -p "$T"
+          mkdir -p "$T" "$T/proj"
           printf 'int add(int a,int b){return a+b;}\n' > "$T/t.c"
           gcc -shared -fPIC -o "$T/t.so" "$T/t.c"
           export GHIDRA_OUT="$T/out.c"

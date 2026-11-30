@@ -24,7 +24,7 @@ public class ExportDecompiledC extends GhidraScript {
 		try {
 			decompiler.toggleCCode(true);
 			if (!decompiler.openProgram(currentProgram)) {
-				throw new RuntimeException("Decompiler open fail: " + decompiler.getLastError());
+				throw new RuntimeException("Decompiler open fail for " + currentProgram.getName());
 			}
 
 			int ok = 0;

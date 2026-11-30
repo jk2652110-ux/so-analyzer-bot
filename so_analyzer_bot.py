@@ -119,6 +119,17 @@ def out_path(ext):
 # ----------------------------------------------------------
 # 1) Import Lib — Ghidra headless decompile
 # ----------------------------------------------------------
+def _ghidra_error(r):
+    blob = (r.stderr or "") + "\n" + (r.stdout or "")
+    # Poori log Actions me dikhao (debug ke liye)
+    print("---- Ghidra headless output (tail) ----\n" + blob[-8000:], flush=True)
+    err = [l for l in blob.splitlines()
+           if re.search(r"\berror\b|exception|not found|failed|cannot|unable", l, re.I)]
+    if err:
+        return "\n".join(err[-30:])[:1500]
+    return blob[-1500:]
+
+
 def decompile_to_c(input_path, uid):
     if not (os.path.exists(GHIDRA_ANALYZE) and os.access(GHIDRA_ANALYZE, os.X_OK)):
         raise RuntimeError(f"Ghidra analyzeHeadless nahi mili: {GHIDRA_ANALYZE}")
@@ -126,36 +137,45 @@ def decompile_to_c(input_path, uid):
     if not os.path.exists(script_full):
         raise RuntimeError(f"Ghidra script nahi mili: {script_full}")
 
-    out_c = out_path(".c")
-    proj = os.path.join(WORK_DIR, f"proj_{uid}_{int(time.time())}")
-    env = dict(os.environ)
-    env["GHIDRA_OUT"] = out_c
+    # Script naam ke 3 tarike se try karo (naam / bina .java / full path)
+    attempts = [GHIDRA_SCRIPT, GHIDRA_SCRIPT.replace(".java", ""), script_full]
+    last_err = None
 
-    cmd = [
-        GHIDRA_ANALYZE, proj, "AnProj",
-        "-import", input_path,
-        "-scriptPath", GHIDRA_SCRIPTS,
-        "-deleteProject",
-        "-postScript", GHIDRA_SCRIPT,   # script ke baad koi arg nahi (env se path)
-    ]
-    try:
-        r = run_cmd(cmd, timeout=GHIDRA_TIMEOUT, env=env)
-    finally:
-        shutil.rmtree(proj, ignore_errors=True)
+    for i, script in enumerate(attempts, 1):
+        out_c = out_path(".c")
+        if os.path.exists(out_c):
+            os.remove(out_c)
+        proj = os.path.join(WORK_DIR, f"proj_{uid}_{int(time.time())}_{i}")
+        env = dict(os.environ)
+        env["GHIDRA_OUT"] = out_c
 
-    if not os.path.exists(out_c) or os.path.getsize(out_c) == 0:
-        tail = ((r.stderr or "") + "\n" + (r.stdout or ""))[-1200:]
-        raise RuntimeError("Ghidra decompile fail:\n" + tail)
-    return out_c
+        # scriptPath SABSE PEHLE (taaki script discovery me aa jaye)
+        cmd = [
+            GHIDRA_ANALYZE, proj, "AnProj",
+            "-scriptPath", GHIDRA_SCRIPTS,
+            "-import", input_path,
+            "-deleteProject",
+            "-postScript", script,
+        ]
+        try:
+            r = run_cmd(cmd, timeout=GHIDRA_TIMEOUT, env=env)
+        finally:
+            shutil.rmtree(proj, ignore_errors=True)
+
+        if os.path.exists(out_c) and os.path.getsize(out_c) > 0:
+            return out_c
+        last_err = _ghidra_error(r)
+
+    raise RuntimeError("Ghidra decompile fail:\n" + (last_err or "koi output nahi bana"))
 
 
 # ----------------------------------------------------------
 # 2) Structure — ELF header + sections + program headers
 # ----------------------------------------------------------
 def elf_structure(path):
-    head = readelf(["-h", path])
-    sections = readelf(["-SW", path])
-    phdrs = readelf(["-lW", path])
+    head = readelf(["-h"], path)
+    sections = readelf(["-SW"], path)
+    phdrs = readelf(["-lW"], path)
     text = (
         f"ELF STRUCTURE — {os.path.basename(path)}\n"
         f"{'=' * 50}\n\n"
@@ -173,7 +193,7 @@ def elf_structure(path):
 # 3) Offsets — exported symbols (FUNC + OBJECT)
 # ----------------------------------------------------------
 def get_offsets(path):
-    out = readelf(["-sW", path])
+    out = readelf(["-sW"], path)
     funcs, objs = [], []
     for line in out.splitlines():
         p = line.split()

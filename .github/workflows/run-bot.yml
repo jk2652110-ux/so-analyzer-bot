@@ -53,6 +53,24 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Smoke test (Ghidra script + readelf)
+        run: |
+          set -e
+          T="$RUNNER_TEMP/smoke"
+          mkdir -p "$T"
+          printf 'int add(int a,int b){return a+b;}\n' > "$T/t.c"
+          gcc -shared -fPIC -o "$T/t.so" "$T/t.c"
+          export GHIDRA_OUT="$T/out.c"
+          "$HOME/ghidra/support/analyzeHeadless" "$T/proj" Smoke \
+            -scriptPath "$GITHUB_WORKSPACE/ghidra_scripts" \
+            -import "$T/t.so" \
+            -deleteProject \
+            -postScript ExportDecompiledC.java
+          test -s "$GHIDRA_OUT" || { echo "::error::Ghidra output khali hai"; exit 1; }
+          head -20 "$GHIDRA_OUT"
+          readelf -sW "$T/t.so" | head -5
+          echo "SMOKE TEST OK"
+
       - name: Run bot
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}

@@ -348,9 +348,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             chat_id=query.message.chat.id,
                             message_id=query.message.message_id,
                             text=(
-                                "⏳ Ghidra analysis + decompile chal raha hai...\n"
-                                "Bade .so par 10–40 min lag sakte hain.\n"
-                                f"⏱ {beat_state['n']} min"
+                                "⏳ **Ghidra analysis chal rahi hai...**\n\n"
+                                f"⏱ **{beat_state['n']} min** — process chal rahi hai, kripya wait karein.\n"
+                                "🔄 Bot 5:57 baad apne aap restart karega."
                             ),
                         )
                     except Exception:

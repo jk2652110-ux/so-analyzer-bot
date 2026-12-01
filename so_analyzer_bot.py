@@ -12,6 +12,7 @@ import os
 import sys
 import re
 import json
+import gzip
 import time
 import shutil
 import asyncio
@@ -40,7 +41,7 @@ GHIDRA_SCRIPTS = os.getenv("GHIDRA_SCRIPTS") or os.path.join(
 GHIDRA_SCRIPT = "ExportDecompiledC.java"
 
 RESTART_SECONDS = 5 * 3600 + 57 * 60  # 5:57 = 21420 sec
-GHIDRA_TIMEOUT = 3000  # seconds (job limit se kam)
+GHIDRA_TIMEOUT = 5400  # seconds (90 min — bade .so ke liye)
 
 WORK_DIR = os.path.join(tempfile.gettempdir(), "so_analyzer")
 os.makedirs(WORK_DIR, exist_ok=True)
@@ -299,18 +300,56 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action == "import_lib":
             await query.edit_message_text(
                 "⏳ Ghidra analysis + decompile chal raha hai...\n"
-                "(5–20 min lag sakte hain — tab tak bot busy rahega)"
+                "Bade .so par 10–40 min lag sakte hain.\n⏱ 0 min"
             )
-            out = await asyncio.to_thread(decompile_to_c, path, uid)
+
+            # Har minute progress dikhao (taaki lage na ki atak gaya)
+            beat_state = {"n": 0}
+            done_flag = {"v": False}
+
+            async def heartbeat():
+                while not done_flag["v"]:
+                    await asyncio.sleep(60)
+                    if done_flag["v"]:
+                        break
+                    beat_state["n"] += 1
+                    try:
+                        await context.bot.edit_message_text(
+                            chat_id=query.message.chat.id,
+                            message_id=query.message.message_id,
+                            text=(
+                                "⏳ Ghidra analysis + decompile chal raha hai...\n"
+                                "Bade .so par 10–40 min lag sakte hain.\n"
+                                f"⏱ {beat_state['n']} min"
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+            hb = asyncio.create_task(heartbeat())
+            try:
+                out = await asyncio.to_thread(decompile_to_c, path, uid)
+            finally:
+                done_flag["v"] = True
+                hb.cancel()
+
             size = os.path.getsize(out)
-            with open(out, "rb") as fh:
+            send_path, fname = out, f"{base}_decompiled.c"
+            if size > 40 * 1024 * 1024:
+                # Telegram 50MB limit se bachne ke liye gzip
+                gz = out + ".gz"
+                with open(out, "rb") as fi, gzip.open(gz, "wb") as fo:
+                    shutil.copyfileobj(fi, fo)
+                send_path, fname = gz, fname + ".gz"
+
+            with open(send_path, "rb") as fh:
                 await query.message.reply_document(
                     document=fh,
-                    filename=f"{base}_decompiled.c",
+                    filename=fname,
                     caption="✅ Decompiled C code",
                 )
             await query.edit_message_text(
-                f"✅ Import Lib complete! ({size} bytes)\n\nAur kuch chahiye?",
+                f"✅ Import Lib complete! ({size} bytes, {beat_state['n']} min)\n\nAur kuch chahiye?",
                 reply_markup=get_main_keyboard(),
             )
 

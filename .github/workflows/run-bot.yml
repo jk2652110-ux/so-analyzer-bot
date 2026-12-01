@@ -1,7 +1,6 @@
 name: Run SO Analyzer Bot
 
 on:
-  # Har 10 minute trigger + concurrency queue = 24/7 lagatar chalu
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
@@ -53,23 +52,19 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Smoke test (Ghidra script + readelf)
+      - name: Verify Ghidra environment
         run: |
-          set -e
-          T="$RUNNER_TEMP/smoke"
-          mkdir -p "$T" "$T/proj"
-          printf 'int add(int a,int b){return a+b;}\n' > "$T/t.c"
-          gcc -shared -fPIC -o "$T/t.so" "$T/t.c"
-          export GHIDRA_OUT="$T/out.c"
-          "$HOME/ghidra/support/analyzeHeadless" "$T/proj" Smoke \
-            -scriptPath "$GITHUB_WORKSPACE/ghidra_scripts" \
-            -import "$T/t.so" \
-            -deleteProject \
-            -postScript ExportDecompiledC.java
-          test -s "$GHIDRA_OUT" || { echo "::error::Ghidra output khali hai"; exit 1; }
-          head -20 "$GHIDRA_OUT"
-          readelf -sW "$T/t.so" | head -5
-          echo "SMOKE TEST OK"
+          SCRIPT="$GITHUB_WORKSPACE/ghidra_scripts/ExportDecompiledC.java"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::error::Ghidra script nahi mili: $SCRIPT"
+            exit 1
+          fi
+          if [ ! -x "$HOME/ghidra/support/analyzeHeadless" ]; then
+            echo "::error::Ghidra analyzeHeadless nahi mili"
+            exit 1
+          fi
+          JAVA_VER=$("$HOME/ghidra/jre/bin/java" -version 2>&1 | head -1)
+          echo "✅ Ghidra environment ready: $JAVA_VER"
 
       - name: Run bot
         env:

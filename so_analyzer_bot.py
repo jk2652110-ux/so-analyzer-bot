@@ -91,6 +91,7 @@ def get_main_keyboard():
             InlineKeyboardButton("🏗️ Structure", callback_data="structure"),
         ],
         [InlineKeyboardButton("📍 Offsets", callback_data="offsets")],
+        [InlineKeyboardButton("📋 Extract Functions", callback_data="functions")],
     ]
     return InlineKeyboardMarkup(keyboard)
 
@@ -192,8 +193,37 @@ def elf_structure(path):
 
 
 # ----------------------------------------------------------
-# 3) Offsets — exported symbols (FUNC + OBJECT)
+# NEW: Extract function names from decompiled C file
 # ----------------------------------------------------------
+def extract_functions(c_path: str) -> list:
+    """Parse a decompiled C file and extract all function declarations.
+    Looks for patterns like: __int64 sub_1C4910(); void sub_1C4920(); etc."""
+    funcs = []
+    try:
+        with open(c_path, "r", errors="replace") as f:
+            content = f.read()
+        # Match function declarations: return_type name(params);
+        # Patterns: __int64 sub_ABC(), void sub_ABC(), int sub_ABC(unsigned int a1), etc.
+        pattern = r"(__int64|int|void|char|long|float|double|__int128|__uint128|__off64_t)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("
+        matches = re.findall(pattern, content, re.MULTILINE)
+        for ret_type, name in matches:
+            # Skip common keywords and types that aren't function names
+            if name.startswith("_") or name in ("void", "int", "char", "long", "float", "double", "struct", "union", "enum", "return", "if", "for", "while", "case", "default", "switch", "break", "continue", "return", "sizeof", "const", "static", "extern", "inline", "restrict", "register", "typedef", "namespace", "using", "template", "class", "public", "private", "protected", "virtual", "override", "final", "delete", "new", "malloc", "free", "calloc", "realloc", "main", "WinMain", "DllMain", "entry", "_init", "_fini", "_start", "_fini_array", "init", "fini"):
+                continue
+            # Only keep names that look like function names (sub_ prefix or camelCase or UPPER)
+            if not (name.startswith("sub_") or name.isupper() or (name[0].islower() and "_" not in name[:3])):
+                continue
+            funcs.append(name)
+    except Exception as e:
+        print(f"Extract functions error: {e}", flush=True)
+    # Remove duplicates while preserving order
+    seen = set()
+    uniq = []
+    for f in funcs:
+        if f not in seen:
+            seen.add(f)
+            uniq.append(f)
+    return uniq
 def get_offsets(path):
     out = readelf(["-sW"], path)
     funcs, objs = [], []
@@ -379,6 +409,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             await query.edit_message_text(
                 "✅ Offsets ready!\n\nAur kuch chahiye?",
+                reply_markup=get_main_keyboard(),
+            )
+
+        elif action == "functions":
+            await query.edit_message_text("⏳ Functions nikal rahe hain...")
+            funcs = extract_functions(path)
+            lines = [
+                f"📋 FUNCTIONS — {os.path.basename(path)}",
+                f"Total Functions: {len(funcs)}",
+                "",
+                "--- FUNCTIONS ---",
+            ]
+            lines += [f"{n}" for n in funcs[:100]]  # Show first 100
+            if len(funcs) > 100:
+                lines += [f"… and {len(funcs) - 100} more functions"]
+            p = out_path("_functions.txt")
+            with open(p, "w", errors="replace") as f:
+                f.write("\n".join(lines))
+            await query.message.reply_text("\n".join(lines))
+            await query.edit_message_text(
+                "✅ Functions extracted!\n\nAur kuch chahiye?",
                 reply_markup=get_main_keyboard(),
             )
 
